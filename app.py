@@ -5,10 +5,17 @@ from streamlit.errors import StreamlitSecretNotFoundError
 from google import genai
 from google.genai import types
 
-MODEL = "gemini-2.5-flash"
+MODEL = "gemini-3.5-flash-lite"
 
 SINAVLAR = ["Goethe-Zertifikat", "telc Deutsch", "ÖSD Zertifikat"]
 SEVIYELER = ["A1", "A2", "B1"]
+
+
+def hata_mesaji(hata):
+    metin = str(hata)
+    if "429" in metin or "RESOURCE_EXHAUSTED" in metin:
+        return f"Hata (limit dolmuş olabilir, biraz bekle): {hata}"
+    return f"API hatası: {hata}"
 
 
 def sistem_talimati(sinav, seviye):
@@ -75,7 +82,7 @@ if baslat:
             raise ValueError("Model boş bir yanıt döndürdü.")
         st.session_state.mesajlar.append(("assistant", cevap.text))
     except Exception as hata:
-        st.error(f"Hata (limit dolmuş olabilir, biraz bekle): {hata}")
+        st.error(hata_mesaji(hata))
 
 if "chat" not in st.session_state:
     st.info("Soldan sınavını ve seviyeni seç, sonra 'Dersi başlat' düğmesine bas.")
@@ -98,4 +105,4 @@ if soru:
             st.markdown(cevap.text)
             st.session_state.mesajlar.append(("assistant", cevap.text))
         except Exception as hata:
-            st.error(f"Hata (limit dolmuş olabilir, biraz bekle): {hata}")
+            st.error(hata_mesaji(hata))
