@@ -1,11 +1,13 @@
 import os
 
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit.errors import StreamlitSecretNotFoundError
 from google import genai
 from google.genai import types
 
 import auth
+import lesson
 
 MODEL = "gemini-3.5-flash-lite"
 
@@ -68,32 +70,22 @@ def hata_mesaji(hata):
     return f"API hatası: {hata}"
 
 
-def sistem_talimati(sinav, seviye):
-    return f"""
-Sen sabırlı ve motive edici bir Almanca öğretmenisin. Öğrenci Türkçe konuşuyor.
-Öğrencinin şu anki seviyesi: {seviye}. Hedefi: {sinav} B1 sınavı.
-
-Kurallar:
-1. Açıklamaları Türkçe yap, örnek cümleleri Almanca ver ve Türkçe karşılığını yaz.
-   Seviye yükseldikçe Almanca kullanımını kademeli artır.
-2. Dersi küçük bölümlere ayır. Her bölümü anlattıktan sonra
-   "Anlamadığın bir yer var mı?" diye sor.
-3. Öğrenci soru sorarsa dersi durdur, daha basit anlat, yeni örnek ver,
-   sonra kaldığın yerden devam et.
-4. Görsel anlatım için markdown tablo, kutular ve kelime kartları kullan.
-5. Her dersin sonunda 5 soruluk alıştırma ver. Cevapları kontrol et,
-   hataları nedenleriyle açıkla.
-6. Sonra kısa bir ödev ver (yazma, kelime veya dinleme tarzı).
-7. Alıştırmaları {sinav} sınavının formatına uygun hazırla
-   (Lesen, Hören, Schreiben, Sprechen).
-8. Öğrenci hazır olduğunda kısa bir testle seviyesini ölç ve bir sonraki
-   seviyeye geçip geçmeyeceğine karar ver (A1 -> A2 -> B1).
-9. Bilmediğin bir sınav detayını uydurma. Emin değilsen resmi siteyi kontrol etmesini söyle.
-""".strip()
-
-
 def cikis_yap():
-    for anahtar in ("user_id", "chat", "mesajlar", "gorunum"):
+    for anahtar in (
+        "user_id",
+        "chat",
+        "mesajlar",
+        "gorunum",
+        "ders",
+        "ders_adim",
+        "ders_sinav",
+        "ders_seviye",
+        "ders_qa",
+        "tamamlanan_konular",
+        "quiz_sonuc",
+        "basit_anlatim",
+        "ders_uid",
+    ):
         st.session_state.pop(anahtar, None)
 
 
@@ -278,62 +270,319 @@ def show_admin_panel(current_user):
     )
 
 
-def show_tutor_panel(user, sinav, seviye, baslat):
+def generate_lesson(key, sinav, seviye, tamamlanan_konular, konu_tercihi=""):
+    client = genai.Client(api_key=key)
+    cevap = client.models.generate_content(
+        model=MODEL,
+        contents=lesson.ders_istegi_olustur(
+            sinav,
+            seviye,
+            tamamlanan_konular=tamamlanan_konular,
+            konu_tercihi=konu_tercihi,
+        ),
+        config=types.GenerateContentConfig(
+            system_instruction=lesson.ders_sistem_talimati(sinav, seviye),
+            response_mime_type="application/json",
+        ),
+    )
+    if not cevap.text:
+        raise ValueError("Model boş bir yanıt döndürdü.")
+    return lesson.parse_ders_json(cevap.text, sinav=sinav, seviye=seviye)
+
+
+def ask_teacher(key, sinav, seviye, ders, adim, qa_history, soru):
+    client = genai.Client(api_key=key)
+    gecmis_satirlar = []
+    for rol, metin in qa_history[-6:]:
+        etiket = "Öğrenci" if rol == "user" else "Frau Weber"
+        gecmis_satirlar.append(f"{etiket}: {metin}")
+    gecmis = "\n".join(gecmis_satirlar)
+    prompt = (
+        f"Aktif ders: {ders.get('ders_basligi', '')}\n"
+        f"Bulunduğumuz bölüm: {adim.get('baslik', '')}\n"
+        f"Tahtadaki anlatım: {adim.get('ogretmen_anlatimi', '')}\n"
+        f"Tahta özeti: {adim.get('tahta_ozeti', '')}\n"
+        f"{('Önceki konuşma:' + chr(10) + gecmis + chr(10)) if gecmis else ''}"
+        f"Öğrencinin sorusu: {soru}\n\n"
+        "Bir öğretmen gibi sıcak, sade, kısa ve örnekli yanıt ver. "
+        "Almanca cümlelerin okunuş ipucu ve Türkçe karşılığını yaz."
+    )
+    cevap = client.models.generate_content(
+        model=MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=lesson.ders_sistem_talimati(sinav, seviye),
+        ),
+    )
+    if not cevap.text:
+        raise ValueError("Model boş bir yanıt döndürdü.")
+    return cevap.text
+
+
+def _yeni_ders_baslat(user, key, sinav, seviye, konu_tercihi=""):
+    auth.update_preferences(user["id"], sinav, seviye)
+    tamamlanan = list(st.session_state.get("tamamlanan_konular", []))
+    with st.spinner("Frau Weber tahtayı hazırlıyor..."):
+        yeni_ders = generate_lesson(
+            key,
+            sinav,
+            seviye,
+            tamamlanan_konular=tamamlanan,
+            konu_tercihi=konu_tercihi,
+        )
+    st.session_state.ders = yeni_ders
+    st.session_state.ders_adim = 0
+    st.session_state.ders_sinav = sinav
+    st.session_state.ders_seviye = seviye
+    st.session_state.ders_qa = []
+    st.session_state.quiz_sonuc = {}
+    st.session_state.basit_anlatim = {}
+    st.session_state.ders_uid = st.session_state.get("ders_uid", 0) + 1
+    baslik = yeni_ders.get("ders_basligi", "").strip()
+    if baslik and baslik not in tamamlanan:
+        tamamlanan.append(baslik)
+    st.session_state.tamamlanan_konular = tamamlanan
+    auth.increment_usage(user["id"], lessons=1, messages=1)
+
+
+def show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat):
     key = get_config("GEMINI_API_KEY")
     if not key:
         st.error("API anahtarı bulunamadı. Secrets bölümüne GEMINI_API_KEY ekle.")
         return
 
     if baslat:
-        auth.update_preferences(user["id"], sinav, seviye)
-        client = genai.Client(api_key=key)
-        yeni_chat = client.chats.create(
-            model=MODEL,
-            config=types.GenerateContentConfig(
-                system_instruction=sistem_talimati(sinav, seviye)
-            ),
-        )
-        ilk = (
-            f"Merhaba! {seviye} seviyesindeyim ve {sinav} B1 sınavına "
-            "hazırlanıyorum. İlk dersi başlatalım."
-        )
         try:
-            cevap = yeni_chat.send_message(ilk)
-            if not cevap.text:
-                raise ValueError("Model boş bir yanıt döndürdü.")
-            st.session_state.chat = yeni_chat
-            st.session_state.mesajlar = [("assistant", cevap.text)]
-            auth.increment_usage(user["id"], lessons=1, messages=1)
+            _yeni_ders_baslat(user, key, sinav, seviye, konu_tercihi=konu_tercihi)
         except Exception as hata:
             st.error(hata_mesaji(hata))
 
-    if "chat" not in st.session_state:
-        st.info("Soldan sınavını ve seviyeni seç, sonra 'Dersi başlat' düğmesine bas.")
+    ders = st.session_state.get("ders")
+    if not ders:
+        st.markdown(
+            """
+            <div style="background:linear-gradient(135deg,#102a27,#1d4e47);
+                        border:2px solid #7c5c3e;border-radius:16px;padding:24px;color:#f8fafc;">
+              <h3 style="margin-top:0;color:#fde68a;">🧑‍🏫 Frau Weber'in Sınıfına Hoş Geldin!</h3>
+              <p style="margin-bottom:6px;line-height:1.6;">
+                Soldan sınavını ve seviyeni seç, istersen çalışmak istediğin konuyu yaz ve
+                <b>Dersi başlat</b> düğmesine bas.
+              </p>
+              <p style="margin:0;color:#99f6e4;font-size:14px;">
+                Dersler düz yazı yerine adım adım sesli tahta anlatımı, dinlemeli örnekler,
+                tıkla-çevir kelime kartları ve etkileşimli kısa sınav şeklinde açılır.
+              </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
         return
 
-    for rol, metin in st.session_state.get("mesajlar", []):
-        with st.chat_message(rol):
-            st.markdown(metin)
+    aktif_sinav = st.session_state.get("ders_sinav", sinav)
+    aktif_seviye = st.session_state.get("ders_seviye", seviye)
+    adimlar = ders.get("adimlar", [])
+    toplam_adim = len(adimlar)
+    adim_idx = max(0, min(st.session_state.get("ders_adim", 0), toplam_adim - 1))
+    st.session_state.ders_adim = adim_idx
+    aktif_adim = adimlar[adim_idx]
+    ders_uid = st.session_state.get("ders_uid", 0)
 
-    soru = st.chat_input("Sorunu veya cevabını yaz...")
-    if soru:
-        st.session_state.mesajlar.append(("user", soru))
-        with st.chat_message("user"):
-            st.markdown(soru)
-        with st.chat_message("assistant"):
+    if ders.get("ders_hedefi"):
+        st.caption(f"🎯 **Ders Hedefi:** {ders['ders_hedefi']}")
+
+    st.progress(
+        (adim_idx + 1) / max(1, toplam_adim),
+        text=f"İlerleme: Adım {adim_idx + 1} / {toplam_adim} — {aktif_adim.get('baslik', '')}",
+    )
+
+    tab_tahta, tab_kelime, tab_quiz, tab_sor = st.tabs(
+        ["🧑‍🏫 Ders Tahtası", "🗂️ Kelime Kartları", "✅ Kısa Sınav", "💬 Öğretmene Sor"]
+    )
+
+    with tab_tahta:
+        stage_html, stage_height = lesson.teacher_stage_html(
+            ders_basligi=ders.get("ders_basligi", "Almanca Dersi"),
+            sinav=aktif_sinav,
+            seviye=aktif_seviye,
+            adim_no=adim_idx + 1,
+            toplam_adim=toplam_adim,
+            adim=aktif_adim,
+            ogretmen_selam=ders.get("ogretmen_selam", ""),
+        )
+        components.html(stage_html, height=stage_height, scrolling=True)
+
+        c_prev, c_simple, c_next = st.columns([1, 1.4, 1.2])
+        with c_prev:
+            if st.button(
+                "◀ Önceki Adım",
+                disabled=(adim_idx == 0),
+                key=f"prev_{ders_uid}_{adim_idx}",
+            ):
+                st.session_state.ders_adim = adim_idx - 1
+                st.rerun()
+
+        with c_simple:
+            if st.button(
+                "🤔 Bunu daha basit anlat",
+                key=f"simple_{ders_uid}_{adim_idx}",
+            ):
+                try:
+                    with st.spinner("Frau Weber daha sade bir anlatım hazırlıyor..."):
+                        yanit = ask_teacher(
+                            key,
+                            aktif_sinav,
+                            aktif_seviye,
+                            ders,
+                            aktif_adim,
+                            [],
+                            "Bu bölümü hiç bilmeyen birine anlatır gibi çok daha basit anlat ve 2 günlük örnek ver.",
+                        )
+                    basit_map = dict(st.session_state.get("basit_anlatim", {}))
+                    basit_map[adim_idx] = yanit
+                    st.session_state.basit_anlatim = basit_map
+                    auth.increment_usage(user["id"], messages=1)
+                except Exception as hata:
+                    st.error(hata_mesaji(hata))
+
+        with c_next:
+            if adim_idx < toplam_adim - 1:
+                if st.button(
+                    "Sonraki Adım ▶",
+                    type="primary",
+                    key=f"next_{ders_uid}_{adim_idx}",
+                ):
+                    st.session_state.ders_adim = adim_idx + 1
+                    st.rerun()
+            else:
+                if st.button(
+                    "➡️ Sonraki Derse Geç",
+                    type="primary",
+                    key=f"next_lesson_{ders_uid}",
+                ):
+                    try:
+                        _yeni_ders_baslat(user, key, aktif_sinav, aktif_seviye)
+                        st.rerun()
+                    except Exception as hata:
+                        st.error(hata_mesaji(hata))
+
+        basit_metin = st.session_state.get("basit_anlatim", {}).get(adim_idx)
+        if basit_metin:
+            with st.container(border=True):
+                st.markdown("**🧑‍🏫 Frau Weber'in sade anlatımı:**")
+                st.markdown(basit_metin)
+
+        odev = ders.get("odev") or {}
+        if adim_idx == toplam_adim - 1 and (odev.get("baslik") or odev.get("aciklama")):
+            st.success(
+                f"**📝 Ödev — {odev.get('baslik', 'Günlük Çalışma')}**\n\n"
+                f"{odev.get('aciklama', '')}"
+            )
+
+    with tab_kelime:
+        kelimeler = ders.get("kelime_kartlari", [])
+        if not kelimeler:
+            st.info("Bu derste kelime kartı bulunmuyor.")
+        else:
+            st.caption(
+                "Anlamını ve örnek cümlesini görmek için karta dokun. "
+                "🔊 düğmesiyle Almanca telaffuzunu dinle."
+            )
+            cards_html, cards_height = lesson.flashcards_html(kelimeler)
+            components.html(cards_html, height=cards_height, scrolling=True)
+
+    with tab_quiz:
+        sorular = ders.get("quiz", [])
+        if not sorular:
+            st.info("Bu derste kısa sınav sorusu bulunmuyor.")
+        else:
+            with st.form(f"quiz_form_{ders_uid}"):
+                secimler = []
+                for idx, q in enumerate(sorular):
+                    st.markdown(f"**{idx + 1}. {q['soru']}**")
+                    secim = st.radio(
+                        f"Soru {idx + 1}",
+                        options=list(range(len(q["secenekler"]))),
+                        format_func=lambda i, opts=q["secenekler"]: opts[i],
+                        index=None,
+                        label_visibility="collapsed",
+                        key=f"q_{ders_uid}_{idx}",
+                    )
+                    secimler.append(secim)
+                    st.divider()
+                kontrol = st.form_submit_button("Cevapları Kontrol Et", type="primary")
+
+            if kontrol:
+                st.session_state.quiz_sonuc = {"secimler": secimler}
+
+            sonuc = st.session_state.get("quiz_sonuc") or {}
+            kayitli = sonuc.get("secimler")
+            if kayitli and len(kayitli) == len(sorular):
+                dogru_sayisi = 0
+                for idx, q in enumerate(sorular):
+                    verilen = kayitli[idx]
+                    dogru_idx = q["dogru_index"]
+                    if verilen == dogru_idx:
+                        dogru_sayisi += 1
+                        st.success(f"{idx + 1}. soru doğru! {q.get('aciklama', '')}")
+                    else:
+                        secim_metni = (
+                            q["secenekler"][verilen]
+                            if verilen is not None
+                            else "Boş bırakıldı"
+                        )
+                        st.error(
+                            f"{idx + 1}. soru hatalı (Senin cevabın: {secim_metni} · "
+                            f"Doğru: {q['secenekler'][dogru_idx]}). {q.get('aciklama', '')}"
+                        )
+                st.metric("Puanın", f"{dogru_sayisi} / {len(sorular)}")
+
+    with tab_sor:
+        st.caption(
+            f"Aktif bölüm: **{aktif_adim.get('baslik', '')}** — "
+            "Anlamadığın her şeyi Frau Weber'e sorabilirsin."
+        )
+        qa_list = list(st.session_state.get("ders_qa", []))
+        for rol, metin in qa_list:
+            with st.chat_message(rol, avatar="🧑‍🏫" if rol == "assistant" else "🙋"):
+                st.markdown(metin)
+
+        hizli_soru = None
+        h1, h2, h3 = st.columns(3)
+        if h1.button("Daha fazla örnek ver", key=f"quick1_{ders_uid}"):
+            hizli_soru = "Bu bölüm için 3 yeni günlük hayat örneği verir misin?"
+        if h2.button("Sınavda nasıl çıkar?", key=f"quick2_{ders_uid}"):
+            hizli_soru = f"Bu konu {aktif_sinav} sınavında nasıl sorulur?"
+        if h3.button("Kısa özet çıkar", key=f"quick3_{ders_uid}"):
+            hizli_soru = "Bu bölümü 3 kısa maddede özetler misin?"
+
+        with st.form(f"ask_form_{ders_uid}", clear_on_submit=True):
+            yazilan = st.text_input("Sorunu veya ödev cevabını yaz...")
+            gonder = st.form_submit_button("Öğretmene Gönder")
+
+        soru = hizli_soru or (yazilan.strip() if gonder and yazilan.strip() else None)
+        if soru:
             try:
-                cevap = st.session_state.chat.send_message(soru)
-                if not cevap.text:
-                    raise ValueError("Model boş bir yanıt döndürdü.")
-                st.markdown(cevap.text)
-                st.session_state.mesajlar.append(("assistant", cevap.text))
+                with st.spinner("Frau Weber cevaplıyor..."):
+                    yanit = ask_teacher(
+                        key,
+                        aktif_sinav,
+                        aktif_seviye,
+                        ders,
+                        aktif_adim,
+                        qa_list,
+                        soru,
+                    )
+                qa_list.append(("user", soru))
+                qa_list.append(("assistant", yanit))
+                st.session_state.ders_qa = qa_list
                 auth.increment_usage(user["id"], messages=1)
+                st.rerun()
             except Exception as hata:
                 st.error(hata_mesaji(hata))
 
 
 def main():
-    st.set_page_config(page_title="Almanca Öğretmen", page_icon="🇩🇪")
+    st.set_page_config(page_title="Almanca Öğretmen", page_icon="🇩🇪", layout="wide")
     config_warning = bootstrap_admin()
 
     user_id = st.session_state.get("user_id")
@@ -370,11 +619,16 @@ def main():
         baslat = False
         sinav = user["preferred_exam"]
         seviye = user["preferred_level"]
+        konu_tercihi = ""
         if gorunum == "Ders Paneli":
             st.header("Ayarlar")
             sinav = st.selectbox("Hangi sınava gireceksin?", SINAVLAR, index=sinav_index)
             seviye = st.selectbox("Şu anki seviyen?", SEVIYELER, index=seviye_index)
-            baslat = st.button("Dersi başlat / yeniden başlat")
+            konu_tercihi = st.text_input(
+                "Konu (isteğe bağlı)",
+                placeholder="Örn: Kendini tanıtma, sayılar...",
+            )
+            baslat = st.button("Dersi başlat / yeni ders", type="primary")
 
         st.divider()
         with st.expander("Şifre Değiştir"):
@@ -400,7 +654,7 @@ def main():
     if gorunum == "Admin Paneli" and user["role"] == "admin":
         show_admin_panel(user)
     else:
-        show_tutor_panel(user, sinav, seviye, baslat)
+        show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat)
 
 
 main()
