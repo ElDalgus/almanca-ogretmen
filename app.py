@@ -1,4 +1,5 @@
 import os
+import time
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -10,10 +11,54 @@ import auth
 import lesson
 import study
 
-MODEL = "gemini-3.5-flash-lite"
+MODEL_FALLBACKS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+]
+MODEL = MODEL_FALLBACKS[0]
 
 SINAVLAR = ["Goethe-Zertifikat", "telc Deutsch", "ÖSD Zertifikat"]
 SEVIYELER = ["A1", "A2", "B1"]
+
+_FALLBACK_ERROR_TOKENS = (
+    "503",
+    "UNAVAILABLE",
+    "504",
+    "DEADLINE_EXCEEDED",
+    "429",
+    "RESOURCE_EXHAUSTED",
+    "404",
+    "NOT_FOUND",
+)
+
+
+def _is_retryable_api_error(hata):
+    metin = str(hata).upper()
+    return any(token in metin for token in _FALLBACK_ERROR_TOKENS)
+
+
+def _call_gemini(key, contents, config):
+    client = genai.Client(api_key=key)
+    son_hata = None
+    for idx, model_name in enumerate(MODEL_FALLBACKS):
+        try:
+            cevap = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+            if not cevap.text:
+                raise ValueError("Model boş bir yanıt döndürdü.")
+            return cevap.text
+        except Exception as hata:
+            son_hata = hata
+            if not _is_retryable_api_error(hata):
+                raise
+            if idx < len(MODEL_FALLBACKS) - 1:
+                time.sleep(0.4)
+    raise son_hata
 
 
 def get_config(name):
@@ -66,7 +111,12 @@ def bootstrap_admin():
 
 
 def hata_mesaji(hata):
-    metin = str(hata)
+    metin = str(hata).upper()
+    if "503" in metin or "UNAVAILABLE" in metin:
+        return (
+            "Gemini sunucuları şu an çok yoğun (geçici 503 hatası). "
+            "Yedek modeller de denendi; birkaç saniye sonra tekrar dene."
+        )
     if "429" in metin or "RESOURCE_EXHAUSTED" in metin:
         return f"Hata (limit dolmuş olabilir, biraz bekle): {hata}"
     return f"API hatası: {hata}"
@@ -279,9 +329,8 @@ def show_admin_panel(current_user):
 
 
 def generate_lesson(key, sinav, seviye, tamamlanan_konular, konu_tercihi=""):
-    client = genai.Client(api_key=key)
-    cevap = client.models.generate_content(
-        model=MODEL,
+    text = _call_gemini(
+        key,
         contents=lesson.ders_istegi_olustur(
             sinav,
             seviye,
@@ -293,13 +342,10 @@ def generate_lesson(key, sinav, seviye, tamamlanan_konular, konu_tercihi=""):
             response_mime_type="application/json",
         ),
     )
-    if not cevap.text:
-        raise ValueError("Model boş bir yanıt döndürdü.")
-    return lesson.parse_ders_json(cevap.text, sinav=sinav, seviye=seviye)
+    return lesson.parse_ders_json(text, sinav=sinav, seviye=seviye)
 
 
 def ask_teacher(key, sinav, seviye, ders, adim, qa_history, soru):
-    client = genai.Client(api_key=key)
     gecmis_satirlar = []
     for rol, metin in qa_history[-6:]:
         etiket = "Öğrenci" if rol == "user" else "Frau Weber"
@@ -315,16 +361,13 @@ def ask_teacher(key, sinav, seviye, ders, adim, qa_history, soru):
         "Bir öğretmen gibi sıcak, sade, kısa ve örnekli yanıt ver. "
         "Almanca cümlelerin okunuş ipucu ve Türkçe karşılığını yaz."
     )
-    cevap = client.models.generate_content(
-        model=MODEL,
+    return _call_gemini(
+        key,
         contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=lesson.ders_sistem_talimati(sinav, seviye),
         ),
     )
-    if not cevap.text:
-        raise ValueError("Model boş bir yanıt döndürdü.")
-    return cevap.text
 
 
 def _yeni_ders_baslat(user, key, sinav, seviye, konu_tercihi=""):
@@ -683,9 +726,8 @@ def show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat):
 
 
 def generate_practice_drill(key, sinav, seviye, odak="Karışık", konu="", not_ozetleri=""):
-    client = genai.Client(api_key=key)
-    cevap = client.models.generate_content(
-        model=MODEL,
+    text = _call_gemini(
+        key,
         contents=lesson.alistirma_istegi_olustur(
             sinav=sinav,
             seviye=seviye,
@@ -698,9 +740,7 @@ def generate_practice_drill(key, sinav, seviye, odak="Karışık", konu="", not_
             response_mime_type="application/json",
         ),
     )
-    if not cevap.text:
-        raise ValueError("Model boş bir yanıt döndürdü.")
-    return lesson.parse_alistirma_json(cevap.text)
+    return lesson.parse_alistirma_json(text)
 
 
 def show_notes_panel(user):
