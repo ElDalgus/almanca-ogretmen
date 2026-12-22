@@ -61,6 +61,14 @@ def init_db(db_path: str | None = None) -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
 
 
 def normalize_username(username: str) -> str:
@@ -81,6 +89,19 @@ def validate_password(password: str) -> tuple[bool, str]:
     if not password or len(password) < 6:
         return False, "Şifre en az 6 karakter olmalıdır."
     return True, ""
+
+
+def is_valid_password_hash(stored_hash: str) -> bool:
+    try:
+        scheme, iter_str, salt_hex, expected_hex = (stored_hash or "").strip().split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        int(iter_str)
+        bytes.fromhex(salt_hex)
+        bytes.fromhex(expected_hex)
+        return True
+    except (ValueError, AttributeError):
+        return False
 
 
 def hash_password(password: str) -> str:
@@ -114,6 +135,30 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+def _get_meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row is not None else None
+
+
+def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        """
+        INSERT INTO meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (key, value),
+    )
+
+
+def _secret_fingerprint(conn: sqlite3.Connection, normalized_username: str, secret_value: str) -> str:
+    key_hex = _get_meta(conn, "admin_sig_key")
+    if not key_hex:
+        key_hex = secrets.token_bytes(32).hex()
+        _set_meta(conn, "admin_sig_key", key_hex)
+    payload = f"{normalized_username}\x00{secret_value}".encode("utf-8")
+    return hmac.new(bytes.fromhex(key_hex), payload, hashlib.sha256).hexdigest()
+
+
 def ensure_admin(
     username: str,
     password: str | None = None,
@@ -124,28 +169,35 @@ def ensure_admin(
     if not ok:
         return False
 
+    clean_hash = (password_hash or "").strip()
+    if clean_hash and not is_valid_password_hash(clean_hash):
+        return False
+    secret_source = clean_hash if clean_hash else (password or "")
+    if not secret_source:
+        return False
+
     init_db(db_path)
     with _connect(db_path) as conn:
+        current_sig = _secret_fingerprint(conn, normalized, secret_source)
+        saved_sig = _get_meta(conn, "admin_secret_sig")
+
         row = conn.execute(
             "SELECT id, role, is_active FROM users WHERE username = ?",
             (normalized,),
         ).fetchone()
-        if row is not None and row["role"] == "admin":
+        if row is not None and row["role"] == "admin" and saved_sig == current_sig:
             if not row["is_active"] and _active_admin_count(conn) == 0:
                 conn.execute("UPDATE users SET is_active = 1 WHERE id = ?", (row["id"],))
             return False
 
-        final_hash = (password_hash or "").strip()
-        if not final_hash:
-            if not password:
-                return False
-            final_hash = hash_password(password)
+        final_hash = clean_hash if clean_hash else hash_password(secret_source)
 
         if row is not None:
             conn.execute(
                 "UPDATE users SET role = 'admin', is_active = 1, password_hash = ? WHERE id = ?",
                 (final_hash, row["id"]),
             )
+            _set_meta(conn, "admin_secret_sig", current_sig)
             return False
 
         conn.execute(
@@ -155,6 +207,7 @@ def ensure_admin(
             """,
             (normalized, final_hash, normalized, _now_iso()),
         )
+        _set_meta(conn, "admin_secret_sig", current_sig)
         return True
 
 

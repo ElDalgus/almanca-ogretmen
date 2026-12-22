@@ -29,12 +29,36 @@ def bootstrap_admin():
     admin_username = get_config("ADMIN_USERNAME")
     admin_password = get_config("ADMIN_PASSWORD")
     admin_password_hash = get_config("ADMIN_PASSWORD_HASH")
-    if admin_username and (admin_password or admin_password_hash):
-        auth.ensure_admin(
-            admin_username,
-            password=admin_password,
-            password_hash=admin_password_hash,
+
+    if not admin_username and not admin_password and not admin_password_hash:
+        if not auth.has_admin():
+            return (
+                "Admin hesabı henüz yapılandırılmadı. "
+                "Streamlit Secrets veya ortam değişkenlerine `ADMIN_USERNAME` ve "
+                "`ADMIN_PASSWORD` (veya `ADMIN_PASSWORD_HASH`) ekleyin."
+            )
+        return None
+    if not admin_username:
+        return "Secrets ayarlarında `ADMIN_USERNAME` eksik."
+    ok_user, user_err = auth.validate_username(admin_username)
+    if not ok_user:
+        return f"`ADMIN_USERNAME` geçersiz: {user_err}"
+    if admin_password_hash and not auth.is_valid_password_hash(admin_password_hash):
+        return (
+            "`ADMIN_PASSWORD_HASH` geçerli bir `pbkdf2_sha256$...` hash değil. "
+            "Düz şifre kullanıyorsanız anahtar adı `ADMIN_PASSWORD` olmalıdır."
         )
+    if not admin_password and not admin_password_hash:
+        return (
+            "Secrets ayarlarında `ADMIN_PASSWORD` (veya `ADMIN_PASSWORD_HASH`) eksik."
+        )
+
+    auth.ensure_admin(
+        admin_username,
+        password=admin_password,
+        password_hash=admin_password_hash,
+    )
+    return None
 
 
 def hata_mesaji(hata):
@@ -73,16 +97,12 @@ def cikis_yap():
         st.session_state.pop(anahtar, None)
 
 
-def show_auth_screen():
+def show_auth_screen(config_warning=None):
     st.title("🇩🇪 Almanca A1 → B1 Öğretmen")
     st.caption("Panele erişmek için giriş yap veya yeni bir hesap oluştur.")
 
-    if not auth.has_admin():
-        st.warning(
-            "Admin hesabı henüz yapılandırılmadı. "
-            "Streamlit Secrets veya ortam değişkenlerine `ADMIN_USERNAME` ve "
-            "`ADMIN_PASSWORD` (veya `ADMIN_PASSWORD_HASH`) ekleyin."
-        )
+    if config_warning:
+        st.warning(config_warning)
 
     tab_giris, tab_kayit = st.tabs(["Giriş Yap", "Hesap Oluştur"])
 
@@ -314,14 +334,14 @@ def show_tutor_panel(user, sinav, seviye, baslat):
 
 def main():
     st.set_page_config(page_title="Almanca Öğretmen", page_icon="🇩🇪")
-    bootstrap_admin()
+    config_warning = bootstrap_admin()
 
     user_id = st.session_state.get("user_id")
     user = auth.get_user_by_id(user_id) if user_id else None
     if not user or not user["is_active"]:
         if user_id:
             cikis_yap()
-        show_auth_screen()
+        show_auth_screen(config_warning)
         return
 
     st.title("🇩🇪 Almanca A1 → B1 Öğretmen")
