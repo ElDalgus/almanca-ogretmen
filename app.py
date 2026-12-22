@@ -8,6 +8,7 @@ from google.genai import types
 
 import auth
 import lesson
+import study
 
 MODEL = "gemini-3.5-flash-lite"
 
@@ -28,6 +29,7 @@ def get_config(name):
 
 def bootstrap_admin():
     auth.init_db()
+    study.init_study_db()
     admin_username = get_config("ADMIN_USERNAME")
     admin_password = get_config("ADMIN_PASSWORD")
     admin_password_hash = get_config("ADMIN_PASSWORD_HASH")
@@ -85,6 +87,9 @@ def cikis_yap():
         "quiz_sonuc",
         "basit_anlatim",
         "ders_uid",
+        "practice_idx",
+        "practice_feedback",
+        "practice_reveal",
     ):
         st.session_state.pop(anahtar, None)
 
@@ -154,12 +159,15 @@ def show_admin_panel(current_user):
     aktif_kullanici = sum(1 for u in users if u["is_active"])
     admin_sayisi = sum(1 for u in users if u["role"] == "admin")
     toplam_mesaj = sum(u["message_count"] for u in users)
+    global_study = study.get_global_study_counts()
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("Toplam Kullanıcı", toplam_kullanici)
-    c2.metric("Aktif Kullanıcı", aktif_kullanici)
+    c2.metric("Aktif", aktif_kullanici)
     c3.metric("Admin", admin_sayisi)
-    c4.metric("Toplam Mesaj", toplam_mesaj)
+    c4.metric("Mesaj", toplam_mesaj)
+    c5.metric("Ders Notu", global_study["notes"])
+    c6.metric("Alıştırma", global_study["practice_items"])
 
     st.markdown("#### Kayıtlı Hesaplar")
     tablo = [
@@ -465,11 +473,45 @@ def show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat):
                     except Exception as hata:
                         st.error(hata_mesaji(hata))
 
+        c_save_note, c_save_hint = st.columns([1.2, 2])
+        with c_save_note:
+            if st.button("📌 Bu adımı notlara kaydet", key=f"save_slide_{ders_uid}_{adim_idx}"):
+                not_baslik, not_icerik = study.format_slide_note(aktif_adim)
+                ok, mesaj = study.add_note(
+                    user_id=user["id"],
+                    title=not_baslik,
+                    content=not_icerik,
+                    note_type="kural",
+                    lesson_title=ders.get("ders_basligi", ""),
+                    exam=aktif_sinav,
+                    level=aktif_seviye,
+                )
+                if ok:
+                    st.success(mesaj)
+                else:
+                    st.info(mesaj)
+        with c_save_hint:
+            st.caption("Önemli kurallar ve örnekler soldaki **Ders Notları** bölümüne kaydedilir.")
+
         basit_metin = st.session_state.get("basit_anlatim", {}).get(adim_idx)
         if basit_metin:
             with st.container(border=True):
                 st.markdown("**🧑‍🏫 Frau Weber'in sade anlatımı:**")
                 st.markdown(basit_metin)
+                if st.button("📌 Sade anlatımı notlara kaydet", key=f"save_simple_{ders_uid}_{adim_idx}"):
+                    ok, mesaj = study.add_note(
+                        user_id=user["id"],
+                        title=f"{aktif_adim.get('baslik', 'Bölüm')} (Sade Anlatım)",
+                        content=basit_metin,
+                        note_type="ipucu",
+                        lesson_title=ders.get("ders_basligi", ""),
+                        exam=aktif_sinav,
+                        level=aktif_seviye,
+                    )
+                    if ok:
+                        st.success(mesaj)
+                    else:
+                        st.info(mesaj)
 
         odev = ders.get("odev") or {}
         if adim_idx == toplam_adim - 1 and (odev.get("baslik") or odev.get("aciklama")):
@@ -487,6 +529,36 @@ def show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat):
                 "Anlamını ve örnek cümlesini görmek için karta dokun. "
                 "🔊 düğmesiyle Almanca telaffuzunu dinle."
             )
+            if st.button(
+                "📌 Tüm kelimeleri notlara ve alıştırmalara kaydet",
+                key=f"save_vocab_{ders_uid}",
+            ):
+                v_title, v_content = study.format_vocab_note(
+                    ders.get("ders_basligi", ""), kelimeler
+                )
+                ok_note, _ = study.add_note(
+                    user_id=user["id"],
+                    title=v_title,
+                    content=v_content,
+                    note_type="kelime",
+                    lesson_title=ders.get("ders_basligi", ""),
+                    exam=aktif_sinav,
+                    level=aktif_seviye,
+                )
+                eklenen_kelime = study.save_vocab_practice_items(
+                    user_id=user["id"],
+                    kelimeler=kelimeler,
+                    lesson_title=ders.get("ders_basligi", ""),
+                    exam=aktif_sinav,
+                    level=aktif_seviye,
+                )
+                if ok_note or eklenen_kelime:
+                    st.success(
+                        f"Kelime listesi Ders Notları'na kaydedildi; "
+                        f"{eklenen_kelime} yeni kelime Alıştırmalar'a eklendi."
+                    )
+                else:
+                    st.info("Bu kelimeler zaten notlarında ve alıştırmalarında kayıtlı.")
             cards_html, cards_height = lesson.flashcards_html(kelimeler)
             components.html(cards_html, height=cards_height, scrolling=True)
 
@@ -495,6 +567,19 @@ def show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat):
         if not sorular:
             st.info("Bu derste kısa sınav sorusu bulunmuyor.")
         else:
+            if st.button("🎯 Bu soruları alıştırmalara kaydet", key=f"save_quiz_{ders_uid}"):
+                eklenen = study.save_quiz_items(
+                    user_id=user["id"],
+                    quiz=sorular,
+                    lesson_title=ders.get("ders_basligi", ""),
+                    exam=aktif_sinav,
+                    level=aktif_seviye,
+                )
+                if eklenen:
+                    st.success(f"{eklenen} soru Alıştırmalar bölümüne kaydedildi.")
+                else:
+                    st.info("Bu sorular zaten Alıştırmalar bölümünde kayıtlı.")
+
             with st.form(f"quiz_form_{ders_uid}"):
                 secimler = []
                 for idx, q in enumerate(sorular):
@@ -513,6 +598,22 @@ def show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat):
 
             if kontrol:
                 st.session_state.quiz_sonuc = {"secimler": secimler}
+                yanlislar = [
+                    q for idx, q in enumerate(sorular) if secimler[idx] != q["dogru_index"]
+                ]
+                if yanlislar:
+                    eklenen_yanlis = study.save_quiz_items(
+                        user_id=user["id"],
+                        quiz=yanlislar,
+                        lesson_title=ders.get("ders_basligi", ""),
+                        exam=aktif_sinav,
+                        level=aktif_seviye,
+                    )
+                    if eklenen_yanlis:
+                        st.info(
+                            f"Yanlış veya boş bıraktığın {eklenen_yanlis} soru "
+                            "tekrar çalışman için **Alıştırmalar** bölümüne eklendi."
+                        )
 
             sonuc = st.session_state.get("quiz_sonuc") or {}
             kayitli = sonuc.get("secimler")
@@ -581,6 +682,389 @@ def show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat):
                 st.error(hata_mesaji(hata))
 
 
+def generate_practice_drill(key, sinav, seviye, odak="Karışık", konu="", not_ozetleri=""):
+    client = genai.Client(api_key=key)
+    cevap = client.models.generate_content(
+        model=MODEL,
+        contents=lesson.alistirma_istegi_olustur(
+            sinav=sinav,
+            seviye=seviye,
+            odak=odak,
+            konu=konu,
+            not_ozetleri=not_ozetleri,
+        ),
+        config=types.GenerateContentConfig(
+            system_instruction=lesson.ders_sistem_talimati(sinav, seviye),
+            response_mime_type="application/json",
+        ),
+    )
+    if not cevap.text:
+        raise ValueError("Model boş bir yanıt döndürdü.")
+    return lesson.parse_alistirma_json(cevap.text)
+
+
+def show_notes_panel(user):
+    st.subheader("📝 Ders Notlarım")
+    st.caption(
+        "Derslerden kaydettiğin kurallar, kelime listeleri, ipuçları ve kendi notların burada toplanır."
+    )
+
+    stats = study.get_study_stats(user["id"])
+    by_type = stats["notes_by_type"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Toplam Not", stats["total_notes"])
+    c2.metric("Kural / Özet", by_type.get("kural", 0))
+    c3.metric("Kelime Listesi", by_type.get("kelime", 0))
+    c4.metric("İpucu & Özel", by_type.get("ipucu", 0) + by_type.get("ozel", 0))
+
+    with st.expander("➕ Yeni Not Ekle"):
+        with st.form("new_note_form", clear_on_submit=True):
+            n_title = st.text_input("Başlık", placeholder="Örn: Artikel kuralları")
+            col_a, col_b = st.columns(2)
+            with col_a:
+                n_type = st.selectbox(
+                    "Kategori",
+                    list(study.VALID_NOTE_TYPES),
+                    format_func=lambda t: study.NOTE_TYPE_LABELS.get(t, t),
+                )
+            with col_b:
+                n_level = st.selectbox(
+                    "Seviye",
+                    SEVIYELER,
+                    index=SEVIYELER.index(user["preferred_level"])
+                    if user["preferred_level"] in SEVIYELER
+                    else 0,
+                )
+            n_content = st.text_area("Not içeriği", height=130)
+            n_save = st.form_submit_button("Notu Kaydet", type="primary")
+        if n_save:
+            ok, mesaj = study.add_note(
+                user_id=user["id"],
+                title=n_title,
+                content=n_content,
+                note_type=n_type,
+                exam=user["preferred_exam"],
+                level=n_level,
+            )
+            if ok:
+                st.success(mesaj)
+                st.rerun()
+            else:
+                st.error(mesaj)
+
+    f1, f2, f3, f4 = st.columns([2, 1.2, 1, 1.2])
+    arama = f1.text_input("Notlarda ara", placeholder="Kelime, kural veya ders adı...")
+    tur_secim = f2.selectbox(
+        "Kategori",
+        ["Tümü"] + list(study.VALID_NOTE_TYPES),
+        format_func=lambda t: "Tümü" if t == "Tümü" else study.NOTE_TYPE_LABELS.get(t, t),
+        key="notes_filter_type",
+    )
+    seviye_secim = f3.selectbox("Seviye", ["Tümü"] + SEVIYELER, key="notes_filter_level")
+
+    all_notes = study.list_notes(user["id"])
+    filtered_notes = study.list_notes(
+        user["id"],
+        search=arama,
+        note_type=None if tur_secim == "Tümü" else tur_secim,
+        level=seviye_secim,
+    )
+
+    with f4:
+        st.write("")
+        st.download_button(
+            "⬇️ İndir (.md)",
+            data=study.export_notes_markdown(all_notes),
+            file_name="almanca-ders-notlarim.md",
+            mime="text/markdown",
+            disabled=not all_notes,
+        )
+
+    if not filtered_notes:
+        st.info(
+            "Henüz gösterilecek not yok. **Ders Paneli** içinden **Bu adımı notlara kaydet** "
+            "düğmesini kullanabilir veya yukarıdan yeni not ekleyebilirsin."
+        )
+        return
+
+    for n in filtered_notes:
+        tur_etiket = study.NOTE_TYPE_LABELS.get(n["note_type"], n["note_type"])
+        meta = " · ".join(
+            p for p in [tur_etiket, n.get("level"), n.get("exam"), n.get("lesson_title")] if p
+        )
+        with st.container(border=True):
+            st.markdown(f"#### {n['title']}")
+            st.caption(f"{meta} — {n['created_at']}")
+            st.markdown(n["content"])
+
+            b_edit, b_del = st.columns([3, 1])
+            with b_edit:
+                with st.expander("Düzenle"):
+                    with st.form(f"edit_note_{n['id']}"):
+                        e_title = st.text_input("Başlık", value=n["title"])
+                        e_type = st.selectbox(
+                            "Kategori",
+                            list(study.VALID_NOTE_TYPES),
+                            index=list(study.VALID_NOTE_TYPES).index(n["note_type"])
+                            if n["note_type"] in study.VALID_NOTE_TYPES
+                            else 3,
+                            format_func=lambda t: study.NOTE_TYPE_LABELS.get(t, t),
+                        )
+                        e_content = st.text_area("İçerik", value=n["content"], height=120)
+                        e_ok = st.form_submit_button("Değişiklikleri Kaydet")
+                    if e_ok:
+                        ok, mesaj = study.update_note(
+                            user["id"], n["id"], e_title, e_content, e_type
+                        )
+                        if ok:
+                            st.success(mesaj)
+                            st.rerun()
+                        else:
+                            st.error(mesaj)
+            with b_del:
+                if st.button("🗑️ Sil", key=f"del_note_{n['id']}"):
+                    ok, mesaj = study.delete_note(user["id"], n["id"])
+                    if ok:
+                        st.success(mesaj)
+                        st.rerun()
+                    else:
+                        st.error(mesaj)
+
+
+def show_practice_panel(user):
+    st.subheader("🎯 Alıştırmalar & Pekiştirme")
+    st.caption(
+        "Derslerden kaydedilen soruları ve kelimeleri tekrar çöz, yanlışlarını pekiştir "
+        "veya yapay zekâdan yeni alıştırma seti üret."
+    )
+
+    stats = study.get_study_stats(user["id"])
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Toplam Soru / Kelime", stats["total_practice"])
+    c2.metric("Toplam Deneme", stats["attempts"])
+    c3.metric("Doğruluk Oranı", f"%{stats['accuracy']}")
+    c4.metric("Tekrar Bekleyen (Yanlış)", stats["wrong"])
+
+    tab_calis, tab_uret = st.tabs(["🏋️ Pekiştirme Çalışması", "✨ Yeni Alıştırma Üret"])
+
+    with tab_calis:
+        f1, f2, f3 = st.columns([1.4, 1, 1.3])
+        mod = f1.selectbox(
+            "Çalışma modu",
+            ["Tümü", "Sadece Yanlışlarım", "Henüz Çözülmemişler"],
+            key="practice_mode",
+        )
+        seviye_f = f2.selectbox("Seviye", ["Tümü"] + SEVIYELER, key="practice_level")
+        tur_f = f3.selectbox(
+            "Tür",
+            ["Tümü", "mcq", "vocab"],
+            format_func=lambda k: {
+                "Tümü": "Tümü",
+                "mcq": "Çoktan Seçmeli",
+                "vocab": "Kelime Tekrarı",
+            }[k],
+            key="practice_kind",
+        )
+
+        items = study.list_practice_items(
+            user["id"],
+            mode=mod,
+            level=seviye_f,
+            kind=None if tur_f == "Tümü" else tur_f,
+        )
+        if not items:
+            st.info(
+                "Bu filtrede henüz alıştırma yok. **Ders Paneli** içindeki kısa sınav/kelime "
+                "kartlarını kaydedebilir veya **Yeni Alıştırma Üret** sekmesinden soru oluşturabilirsin."
+            )
+        else:
+            idx = st.session_state.get("practice_idx", 0)
+            idx = max(0, min(idx, len(items) - 1))
+            st.session_state.practice_idx = idx
+            item = items[idx]
+
+            durum_etiket = (
+                "🟢 Son: Doğru"
+                if item.get("last_result") == "correct"
+                else "🔴 Son: Yanlış"
+                if item.get("last_result") == "wrong"
+                else "⚪ Yeni"
+            )
+            meta = " · ".join(
+                p
+                for p in [
+                    item.get("level"),
+                    item.get("exam"),
+                    item.get("lesson_title"),
+                    durum_etiket,
+                    f"Deneme: {item['attempts']}",
+                ]
+                if p
+            )
+            st.progress((idx + 1) / len(items), text=f"Soru {idx + 1} / {len(items)}")
+
+            with st.container(border=True):
+                st.caption(meta)
+                if item["kind"] == "mcq":
+                    st.markdown(f"### {item['question']}")
+                    opts = item.get("options") or []
+                    with st.form(f"prac_mcq_{item['id']}"):
+                        secim = st.radio(
+                            "Seçeneğini belirle",
+                            options=list(range(len(opts))),
+                            format_func=lambda i, o=opts: o[i],
+                            index=None,
+                            key=f"prac_radio_{item['id']}",
+                        )
+                        cevapla = st.form_submit_button("Cevabı Kontrol Et", type="primary")
+                    if cevapla:
+                        if secim is None:
+                            st.warning("Önce bir seçenek işaretle.")
+                        else:
+                            dogru = secim == item["answer_index"]
+                            study.record_practice_result(user["id"], item["id"], dogru)
+                            if dogru:
+                                st.session_state.practice_feedback = (
+                                    item["id"],
+                                    "success",
+                                    f"Harika! Doğru cevap. {item.get('explanation', '')}",
+                                )
+                            else:
+                                st.session_state.practice_feedback = (
+                                    item["id"],
+                                    "error",
+                                    f"Yanlış oldu. Doğru cevap: **{opts[item['answer_index']]}**. "
+                                    f"{item.get('explanation', '')}",
+                                )
+                            st.rerun()
+                else:
+                    st.markdown(f"### {item['question']}")
+                    components.html(
+                        lesson.pronounce_button_html(item["question"]),
+                        height=46,
+                    )
+                    if st.button("👁️ Türkçesini Göster", key=f"rev_{item['id']}"):
+                        st.session_state.practice_reveal = item["id"]
+
+                    if st.session_state.get("practice_reveal") == item["id"]:
+                        st.info(
+                            f"**Anlamı:** {item['answer_text']}"
+                            + (f"\n\n{item['explanation']}" if item.get("explanation") else "")
+                        )
+                        g1, g2 = st.columns(2)
+                        if g1.button("✅ Bildim", type="primary", key=f"know_{item['id']}"):
+                            study.record_practice_result(user["id"], item["id"], True)
+                            st.toast(f"✅ `{item['question']}` doğru olarak işaretlendi.")
+                            st.session_state.practice_feedback = None
+                            st.session_state.practice_reveal = None
+                            st.session_state.practice_idx = (idx + 1) % len(items)
+                            st.rerun()
+                        if g2.button("🔁 Tekrar etmeliyim", key=f"again_{item['id']}"):
+                            study.record_practice_result(user["id"], item["id"], False)
+                            st.toast(f"🔁 `{item['question']}` tekrar listesine alındı.")
+                            st.session_state.practice_feedback = None
+                            st.session_state.practice_reveal = None
+                            st.session_state.practice_idx = (idx + 1) % len(items)
+                            st.rerun()
+
+                fb = st.session_state.get("practice_feedback")
+                if fb and fb[0] == item["id"]:
+                    _, kind_fb, msg_fb = fb
+                    if kind_fb == "success":
+                        st.success(msg_fb)
+                    else:
+                        st.error(msg_fb)
+
+            p_prev, p_del, p_next = st.columns([1, 1, 1])
+            with p_prev:
+                if st.button("◀ Önceki", disabled=(idx == 0), key="prac_prev"):
+                    st.session_state.practice_idx = idx - 1
+                    st.session_state.practice_feedback = None
+                    st.session_state.practice_reveal = None
+                    st.rerun()
+            with p_del:
+                if st.button("🗑️ Bu soruyu sil", key=f"prac_del_{item['id']}"):
+                    study.delete_practice_item(user["id"], item["id"])
+                    st.session_state.practice_feedback = None
+                    st.session_state.practice_reveal = None
+                    st.session_state.practice_idx = max(0, idx - 1)
+                    st.rerun()
+            with p_next:
+                if st.button("Sonraki ▶", disabled=(idx >= len(items) - 1), key="prac_next"):
+                    st.session_state.practice_idx = idx + 1
+                    st.session_state.practice_feedback = None
+                    st.session_state.practice_reveal = None
+                    st.rerun()
+
+    with tab_uret:
+        key = get_config("GEMINI_API_KEY")
+        if not key:
+            st.error("API anahtarı bulunamadı. Secrets bölümüne GEMINI_API_KEY ekle.")
+            return
+
+        with st.form("generate_drill_form"):
+            g1, g2, g3 = st.columns(3)
+            sinav = g1.selectbox(
+                "Sınav",
+                SINAVLAR,
+                index=SINAVLAR.index(user["preferred_exam"])
+                if user["preferred_exam"] in SINAVLAR
+                else 0,
+            )
+            seviye = g2.selectbox(
+                "Seviye",
+                SEVIYELER,
+                index=SEVIYELER.index(user["preferred_level"])
+                if user["preferred_level"] in SEVIYELER
+                else 0,
+            )
+            odak = g3.selectbox(
+                "Odak",
+                ["Karışık", "Kelime", "Dilbilgisi", "Okuma (Lesen)", "Günlük Diyalog"],
+            )
+            konu = st.text_input(
+                "Konu (isteğe bağlı)",
+                placeholder="Örn: Akkusativ, saatler, alışveriş...",
+            )
+            notlardan_uret = st.checkbox("Kayıtlı ders notlarımdan soru üret", value=False)
+            uret = st.form_submit_button("✨ 5 Yeni Pekiştirme Sorusu Üret", type="primary")
+
+        if uret:
+            not_ozeti = ""
+            if notlardan_uret:
+                kayitli_notlar = study.list_notes(user["id"])[:6]
+                if not kayitli_notlar:
+                    st.warning("Henüz kayıtlı ders notun yok; genel konulardan üretilecek.")
+                else:
+                    not_ozeti = "\n\n".join(
+                        f"- {n['title']}: {n['content'][:350]}" for n in kayitli_notlar
+                    )
+            try:
+                with st.spinner("Frau Weber pekiştirme sorularını hazırlıyor..."):
+                    set_baslik, sorular = generate_practice_drill(
+                        key, sinav, seviye, odak=odak, konu=konu, not_ozetleri=not_ozeti
+                    )
+                if not sorular:
+                    st.error("Sorular oluşturulamadı, lütfen tekrar dene.")
+                else:
+                    eklenen = study.save_quiz_items(
+                        user_id=user["id"],
+                        quiz=sorular,
+                        lesson_title=set_baslik or f"{seviye} Pekiştirme",
+                        exam=sinav,
+                        level=seviye,
+                    )
+                    auth.increment_usage(user["id"], messages=1)
+                    st.session_state.practice_idx = 0
+                    st.session_state.practice_feedback = None
+                    st.success(
+                        f"**{set_baslik}** setinden {eklenen} yeni soru eklendi! "
+                        "**Pekiştirme Çalışması** sekmesinden hemen çözebilirsin."
+                    )
+            except Exception as hata:
+                st.error(hata_mesaji(hata))
+
+
 def main():
     st.set_page_config(page_title="Almanca Öğretmen", page_icon="🇩🇪", layout="wide")
     config_warning = bootstrap_admin()
@@ -600,9 +1084,16 @@ def main():
         st.markdown(f"**{user['display_name']}** (`@{user['username']}`)")
         st.caption(f"Rol: {rol_etiket}")
 
-        gorunum = "Ders Paneli"
+        menu_items = ["🧑‍🏫 Ders Paneli", "📝 Ders Notları", "🎯 Alıştırmalar"]
         if user["role"] == "admin":
-            gorunum = st.radio("Görünüm", ["Ders Paneli", "Admin Paneli"], key="gorunum")
+            menu_items.append("🛡️ Admin Paneli")
+
+        gorunum = st.radio("Menü", menu_items, key="gorunum")
+
+        s_stats = study.get_study_stats(user["id"])
+        st.caption(
+            f"📌 {s_stats['total_notes']} not · 🎯 {s_stats['total_practice']} alıştırma"
+        )
 
         st.divider()
         sinav_index = (
@@ -620,7 +1111,7 @@ def main():
         sinav = user["preferred_exam"]
         seviye = user["preferred_level"]
         konu_tercihi = ""
-        if gorunum == "Ders Paneli":
+        if gorunum == "🧑‍🏫 Ders Paneli":
             st.header("Ayarlar")
             sinav = st.selectbox("Hangi sınava gireceksin?", SINAVLAR, index=sinav_index)
             seviye = st.selectbox("Şu anki seviyen?", SEVIYELER, index=seviye_index)
@@ -651,8 +1142,12 @@ def main():
             cikis_yap()
             st.rerun()
 
-    if gorunum == "Admin Paneli" and user["role"] == "admin":
+    if gorunum == "🛡️ Admin Paneli" and user["role"] == "admin":
         show_admin_panel(user)
+    elif gorunum == "📝 Ders Notları":
+        show_notes_panel(user)
+    elif gorunum == "🎯 Alıştırmalar":
+        show_practice_panel(user)
     else:
         show_tutor_panel(user, sinav, seviye, konu_tercihi, baslat)
 

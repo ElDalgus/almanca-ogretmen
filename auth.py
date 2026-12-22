@@ -35,6 +35,7 @@ def _connect(db_path: str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode=WAL")
     except sqlite3.Error:
         pass

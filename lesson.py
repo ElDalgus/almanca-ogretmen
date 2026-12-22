@@ -766,3 +766,113 @@ function playWord(idx) {{
 </body>
 </html>"""
     return page_html, height
+
+
+def alistirma_istegi_olustur(
+    sinav: str,
+    seviye: str,
+    odak: str = "Karışık",
+    konu: str = "",
+    not_ozetleri: str = "",
+) -> str:
+    ek_konu = f"\nÖzellikle şu konuya odaklan: {konu.strip()}." if (konu or "").strip() else ""
+    ek_not = (
+        f"\nÖğrencinin kayıtlı ders notlarından yararlanarak pekiştirme soruları üret:\n{not_ozetleri.strip()[:2500]}"
+        if (not_ozetleri or "").strip()
+        else ""
+    )
+    return f"""
+{seviye} seviyesinde {sinav} B1 hedefine uygun 5 adet pekiştirme alıştırması hazırla.
+Odak türü: {odak}.{ek_konu}{ek_not}
+
+Yanıtı SADECE geçerli bir JSON nesnesi olarak döndür:
+{{
+  "baslik": "Kısa set başlığı",
+  "sorular": [
+    {{
+      "soru": "Net ve sınav formatına uygun soru metni",
+      "secenekler": ["A) ...", "B) ...", "C) ...", "D) ..."],
+      "dogru_index": 0,
+      "aciklama": "Doğru cevabın nedenini açıklayan kısa Türkçe not"
+    }}
+  ]
+}}
+
+Kurallar:
+- `sorular` tam 5 soru içersin.
+- Her soruda 4 seçenek ve 0-3 arasında tam sayı `dogru_index` olsun.
+- Açıklamalar Türkçe, örnek ifadeler Almanca olsun.
+""".strip()
+
+
+def parse_alistirma_json(raw_text: str) -> tuple[str, list[dict]]:
+    cleaned = _extract_json_text(raw_text)
+    try:
+        data = json.loads(cleaned)
+    except (ValueError, TypeError):
+        return "", []
+    if not isinstance(data, dict):
+        return "", []
+
+    baslik = str(data.get("baslik", "Pekiştirme Alıştırması")).strip()
+    sorular = []
+    for q in data.get("sorular", []) or []:
+        if not isinstance(q, dict):
+            continue
+        secenekler = [str(s).strip() for s in (q.get("secenekler") or []) if str(s).strip()]
+        soru = str(q.get("soru", "")).strip()
+        if not soru or len(secenekler) < 2:
+            continue
+        try:
+            dogru = int(q.get("dogru_index", 0))
+        except (ValueError, TypeError):
+            dogru = 0
+        dogru = max(0, min(dogru, len(secenekler) - 1))
+        sorular.append(
+            {
+                "soru": soru,
+                "secenekler": secenekler,
+                "dogru_index": dogru,
+                "aciklama": str(q.get("aciklama", "")).strip(),
+            }
+        )
+    return baslik, sorular
+
+
+def pronounce_button_html(text: str, label: str = "🔊 Almanca Dinle") -> str:
+    return f"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<style>
+  body {{ margin: 0; padding: 2px 0; background: transparent; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  button {{
+    border: none; border-radius: 999px; padding: 7px 14px;
+    background: #0f766e; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer;
+    margin-right: 6px;
+  }}
+  button.slow {{ background: #d97706; }}
+  button:hover {{ opacity: 0.9; }}
+</style>
+</head>
+<body>
+<button type="button" onclick="speak(0.92)">{_esc(label)}</button>
+<button type="button" class="slow" onclick="speak(0.68)">🐢 Yavaş</button>
+<script>
+const PHRASE = {_safe_js_json(text)};
+function speak(rate) {{
+  if (!("speechSynthesis" in window)) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(PHRASE);
+  u.lang = "de-DE";
+  u.rate = rate;
+  const voices = window.speechSynthesis.getVoices();
+  const v = voices.find(x => (x.lang || "").toLowerCase() === "de-de")
+         || voices.find(x => (x.lang || "").toLowerCase().startsWith("de"));
+  if (v) u.voice = v;
+  window.speechSynthesis.speak(u);
+}}
+</script>
+</body>
+</html>"""
+
